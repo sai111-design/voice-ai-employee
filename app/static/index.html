@@ -1,0 +1,303 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Voice AI Employee</title>
+<style>
+  :root {
+    color-scheme: light dark;
+    --line: color-mix(in srgb, currentColor 14%, transparent);
+    --soft: color-mix(in srgb, currentColor 6%, transparent);
+    --dim:  color-mix(in srgb, currentColor 60%, transparent);
+  }
+  * { box-sizing: border-box; }
+  body {
+    font: 15px/1.6 ui-sans-serif, system-ui, -apple-system, "Segoe UI", sans-serif;
+    max-width: 760px; margin: 0 auto; padding: 2.5rem 1.25rem 4rem;
+  }
+  h1 { font-size: 1.3rem; margin: 0 0 .2rem; }
+  .sub { color: var(--dim); font-size: .875rem; margin: 0 0 1.75rem; }
+  .row { display: flex; gap: .5rem; align-items: center; flex-wrap: wrap; }
+
+  fieldset { border: 1px solid var(--line); border-radius: 10px; padding: 1rem 1.1rem;
+             margin: 0 0 1.1rem; }
+  legend { font-size: .75rem; text-transform: uppercase; letter-spacing: .07em;
+           color: var(--dim); padding: 0 .4rem; }
+
+  #drop { border: 1.5px dashed var(--line); border-radius: 8px; padding: 1.4rem;
+          text-align: center; cursor: pointer; transition: border-color .15s, background .15s; }
+  #drop:hover, #drop.over { border-color: currentColor; background: var(--soft); }
+  #drop input { display: none; }
+
+  input[type=text] { flex: 1; min-width: 12rem; padding: .6rem .75rem; font: inherit;
+                     border: 1px solid var(--line); border-radius: 8px;
+                     background: transparent; color: inherit; }
+  button { padding: .6rem 1.1rem; font: inherit; font-weight: 550; cursor: pointer;
+           border: 1px solid var(--line); border-radius: 8px; background: var(--soft);
+           color: inherit; }
+  button:disabled { opacity: .4; cursor: not-allowed; }
+  select { padding: .45rem .5rem; font: inherit; border: 1px solid var(--line);
+           border-radius: 7px; background: transparent; color: inherit; }
+
+  #answer { font-size: 1.05rem; min-height: 3.2rem; white-space: pre-wrap; }
+  #answer.refused { color: #c2410c; }
+  @media (prefers-color-scheme: dark) { #answer.refused { color: #fb923c; } }
+  .cursor { display: inline-block; width: .5ch; background: currentColor;
+            animation: blink 1s steps(2) infinite; }
+  @keyframes blink { 50% { opacity: 0; } }
+
+  .chips { display: flex; gap: .4rem; flex-wrap: wrap; margin-top: .75rem; }
+  .chip { font-size: .75rem; padding: .16rem .5rem; border-radius: 999px;
+          background: var(--soft); border: 1px solid var(--line); color: var(--dim); }
+
+  table { width: 100%; border-collapse: collapse; font-size: .8rem; }
+  td { padding: .28rem .4rem; border-bottom: 1px solid var(--line); }
+  td:first-child { color: var(--dim); }
+  td:last-child { text-align: right; font-variant-numeric: tabular-nums;
+                  font-family: ui-monospace, monospace; }
+  .hl { font-weight: 650; }
+
+  .note { font-size: .8rem; color: var(--dim); margin-top: .5rem; }
+  .err { color: #b91c1c; font-size: .85rem; }
+  @media (prefers-color-scheme: dark) { .err { color: #f87171; } }
+</style>
+</head>
+<body>
+
+<h1>Voice AI Employee</h1>
+<p class="sub" id="sub">connecting&hellip;</p>
+
+<fieldset>
+  <legend>Document</legend>
+  <label id="drop">
+    <input type="file" id="file" accept="application/pdf">
+    <span id="dropLabel">Drop a PDF here, or click to choose</span>
+  </label>
+  <div class="note" id="docInfo"></div>
+</fieldset>
+
+<fieldset>
+  <legend>Ask</legend>
+  <form class="row" id="form">
+    <input type="text" id="q" placeholder="Ask something about the document&hellip;"
+           autocomplete="off" disabled>
+    <select id="mode" title="Speech output">
+      <option value="orpheus">Orpheus</option>
+      <option value="browser">Browser voice</option>
+      <option value="off">Text only</option>
+    </select>
+    <button id="send" disabled>Ask</button>
+  </form>
+  <div class="err" id="err"></div>
+</fieldset>
+
+<fieldset>
+  <legend>Answer</legend>
+  <div id="answer"></div>
+  <div class="chips" id="sources"></div>
+</fieldset>
+
+<fieldset>
+  <legend>Latency</legend>
+  <table>
+    <tr><td>Time to first token</td><td class="hl" id="mTtft">&mdash;</td></tr>
+    <tr><td>Time to first audio (client, measured at playback)</td>
+        <td class="hl" id="mTtfa">&mdash;</td></tr>
+    <tr><td>Retrieval (embed + search)</td><td id="mRet">&mdash;</td></tr>
+    <tr><td>Server total</td><td id="mTotal">&mdash;</td></tr>
+    <tr><td>Audio chunks</td><td id="mChunks">&mdash;</td></tr>
+    <tr><td>WebSocket round-trip</td><td id="mRtt">&mdash;</td></tr>
+  </table>
+</fieldset>
+
+<script>
+const $ = (id) => document.getElementById(id);
+let docId = null, asking = false, audioCtx = null, nextStart = 0;
+let tAsk = 0, ttfaClient = null, browserSpoken = 0, answerText = '';
+
+// ---------------------------------------------------------------- websocket
+// Opened on page load, before the user types, so the TCP handshake is already paid
+// for by the time the first question is asked.
+const ws = new WebSocket(`${location.protocol === 'https:' ? 'wss' : 'ws'}://${location.host}/ws`);
+ws.binaryType = 'arraybuffer';
+
+ws.onmessage = (ev) => {
+  if (typeof ev.data !== 'string') return onAudio(ev.data);
+  const m = JSON.parse(ev.data);
+
+  if (m.type === 'session') {
+    $('sub').textContent =
+      `LLM ${m.llm_available ? 'ready' : 'no API key'} · ` +
+      `Orpheus ${m.tts_available ? 'ready' : 'unavailable'}`;
+    if (!m.tts_available) $('mode').value = 'browser';
+    ws.send(JSON.stringify({ type: 'ping', t: performance.now() }));
+  }
+  else if (m.type === 'pong') $('mRtt').textContent = (performance.now() - m.t).toFixed(1) + ' ms';
+  else if (m.type === 'sources') renderSources(m);
+  else if (m.type === 'token') onToken(m.text);
+  else if (m.type === 'done') onDone(m.metrics);
+  else if (m.type === 'audio_error') $('err').textContent = m.message;
+  else if (m.type === 'error') { $('err').textContent = m.message; finish(); }
+};
+ws.onerror = () => { $('sub').textContent = 'websocket error'; };
+ws.onclose = () => { $('sub').textContent += ' · disconnected'; };
+
+// ---------------------------------------------------------------- audio out
+// Raw PCM scheduled on the Web Audio timeline rather than MP3 through MSE: no decode
+// step, and gapless because each buffer is queued at the exact end of the previous one.
+function onAudio(buffer) {
+  const dv = new DataView(buffer);
+  const rate = dv.getUint32(4, true);
+  const pcm = new Int16Array(buffer, 8);
+  if (!pcm.length || !rate) return;
+
+  const buf = audioCtx.createBuffer(1, pcm.length, rate);
+  const ch = buf.getChannelData(0);
+  for (let i = 0; i < pcm.length; i++) ch[i] = pcm[i] / 32768;
+
+  const src = audioCtx.createBufferSource();
+  src.buffer = buf;
+  src.connect(audioCtx.destination);
+
+  const startAt = Math.max(audioCtx.currentTime, nextStart);
+  src.start(startAt);
+  nextStart = startAt + buf.duration;
+
+  if (ttfaClient === null) {
+    // First chunk is scheduled at currentTime, so this is the real moment sound begins.
+    ttfaClient = performance.now() - tAsk;
+    $('mTtfa').textContent = ttfaClient.toFixed(0) + ' ms';
+  }
+}
+
+// Zero-network fallback: instant, but robotic. Also serves as the latency floor.
+function speakBrowser(full) {
+  const pending = full.slice(browserSpoken);
+  const cut = Math.max(pending.lastIndexOf('. '), pending.lastIndexOf('? '),
+                       pending.lastIndexOf('! '));
+  if (cut < 0) return;
+  const say = pending.slice(0, cut + 1);
+  browserSpoken += say.length;
+  const u = new SpeechSynthesisUtterance(say);
+  u.onstart = () => {
+    if (ttfaClient === null) {
+      ttfaClient = performance.now() - tAsk;
+      $('mTtfa').textContent = ttfaClient.toFixed(0) + ' ms (browser)';
+    }
+  };
+  speechSynthesis.speak(u);
+}
+
+// ---------------------------------------------------------------- rendering
+function onToken(text) {
+  answerText += text;
+  $('answer').textContent = answerText;
+  $('answer').appendChild(Object.assign(document.createElement('span'),
+                                        { className: 'cursor', textContent: ' ' }));
+  if ($('mode').value === 'browser') speakBrowser(answerText);
+}
+
+function renderSources(m) {
+  $('sources').innerHTML = '';
+  const seen = new Set();
+  for (const s of m.sources) {
+    if (seen.has(s.page)) continue;
+    seen.add(s.page);
+    const el = document.createElement('span');
+    el.className = 'chip';
+    el.textContent = `page ${s.page} · ${s.score.toFixed(2)}`;
+    el.title = s.text;
+    $('sources').appendChild(el);
+  }
+}
+
+function onDone(m) {
+  $('mTtft').textContent = m.ttft_ms != null ? m.ttft_ms.toFixed(0) + ' ms' : '—';
+  $('mRet').textContent = m.retrieve_ms != null ? m.retrieve_ms.toFixed(1) + ' ms' : '—';
+  $('mTotal').textContent = m.total_ms.toFixed(0) + ' ms';
+  $('mChunks').textContent = m.audio_chunks;
+  if (ttfaClient === null && m.ttfa_ms != null) {
+    $('mTtfa').textContent = m.ttfa_ms.toFixed(0) + ' ms (server)';
+  }
+  if ($('mode').value === 'browser') {  // flush any trailing partial sentence
+    const tail = answerText.slice(browserSpoken).trim();
+    if (tail) { browserSpoken = answerText.length; speechSynthesis.speak(new SpeechSynthesisUtterance(tail)); }
+  }
+  $('answer').classList.toggle('refused', !!m.refused);
+  $('answer').textContent = answerText;
+  finish();
+}
+
+function finish() {
+  asking = false;
+  $('send').disabled = false;
+  $('q').disabled = false;
+  $('q').focus();
+}
+
+// ---------------------------------------------------------------- upload
+const drop = $('drop');
+['dragover', 'dragleave', 'drop'].forEach(evt =>
+  drop.addEventListener(evt, e => {
+    e.preventDefault();
+    drop.classList.toggle('over', evt === 'dragover');
+    if (evt === 'drop' && e.dataTransfer.files[0]) upload(e.dataTransfer.files[0]);
+  }));
+$('file').addEventListener('change', e => e.target.files[0] && upload(e.target.files[0]));
+
+async function upload(file) {
+  $('err').textContent = '';
+  $('docInfo').textContent = `indexing ${file.name}…`;
+  const fd = new FormData();
+  fd.append('file', file);
+  const t = performance.now();
+  try {
+    const r = await fetch('/upload', { method: 'POST', body: fd });
+    const j = await r.json();
+    if (!r.ok) throw new Error(j.detail || 'upload failed');
+    docId = j.doc_id;
+    const wall = (performance.now() - t).toFixed(0);
+    $('dropLabel').textContent = j.name;
+    $('docInfo').textContent =
+      `${j.chunks} chunks over ${j.pages} pages · ` +
+      (j.timings.cached
+        ? `served from cache · ${wall} ms round-trip`
+        : `parse ${j.timings.parse_ms} ms, embed ${j.timings.embed_ms} ms · ${wall} ms round-trip`);
+    $('q').disabled = false;
+    $('send').disabled = false;
+    $('q').focus();
+  } catch (e) {
+    $('docInfo').textContent = '';
+    $('err').textContent = e.message;
+  }
+}
+
+// ---------------------------------------------------------------- ask
+$('form').addEventListener('submit', (e) => {
+  e.preventDefault();
+  const question = $('q').value.trim();
+  if (!question || !docId || asking) return;
+
+  // Autoplay policy: the context must be created/resumed inside a user gesture.
+  if (!audioCtx) audioCtx = new (window.AudioContext || window.webkitAudioContext)();
+  if (audioCtx.state === 'suspended') audioCtx.resume();
+  speechSynthesis.cancel();
+
+  asking = true;
+  answerText = ''; browserSpoken = 0; ttfaClient = null;
+  nextStart = audioCtx.currentTime;
+  $('answer').textContent = ''; $('answer').classList.remove('refused');
+  $('sources').innerHTML = ''; $('err').textContent = '';
+  ['mTtft', 'mTtfa', 'mRet', 'mTotal', 'mChunks'].forEach(k => $(k).textContent = '…');
+  $('send').disabled = true; $('q').disabled = true;
+
+  tAsk = performance.now();
+  ws.send(JSON.stringify({
+    type: 'ask', doc_id: docId, question,
+    audio: $('mode').value === 'orpheus',
+  }));
+});
+</script>
+</body>
+</html>
